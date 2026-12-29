@@ -76,10 +76,15 @@ type QueryAPIImpl struct {
 	maxObjects  int
 	scanBudget  time.Duration
 	indexWindow uint64
+	idx         *mip16SharedIndex
 }
 
 func NewQueryAPI(base *BaseAPI, db kv.TemporalRoDB, maxObjects int) *QueryAPIImpl {
-	return &QueryAPIImpl{BaseAPI: base, db: db, maxObjects: maxObjects, scanBudget: defaultQueryScanBudget}
+	api := &QueryAPIImpl{BaseAPI: base, db: db, maxObjects: maxObjects, scanBudget: defaultQueryScanBudget}
+	if dir := envMip16Dir(); dir != "" {
+		api.idx = openMip16SharedIndex(api, dir)
+	}
+	return api
 }
 
 type QueryBlockRef struct {
@@ -904,21 +909,43 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 		if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
 			return err
 		}
-		if err := api.checkLogsAvailable(ctx, tx, min(from, to), max(from, to), crit); err != nil {
-			return err
+		low, high := min(from, to), max(from, to)
+		var mip16TxNums stream.U64
+		if api.idx != nil {
+			if s, ok, err := api.mip16CandidateStream(ctx, tx, mip16LogClauses(crit), low, high, r.desc, false); err != nil {
+				return err
+			} else if ok {
+				// Portable MIP-16 index supplies candidate txNums directly; only block bodies
+				// and receipts (not Erigon's native log history) are required for the range.
+				if err := api.checkPruneBlocksRange(ctx, tx, low, high); err != nil {
+					return err
+				}
+				if err := api.checkReceiptsAvailable(ctx, tx, low); err != nil {
+					return err
+				}
+				mip16TxNums = s
+			}
+		}
+		if mip16TxNums == nil {
+			if err := api.checkLogsAvailable(ctx, tx, low, high, crit); err != nil {
+				return err
+			}
 		}
 		cfg, err := api.chainConfig(ctx, tx)
 		if err != nil {
 			return err
 		}
 		match := types.NewLogFilter(crit.Addresses, crit.Topics)
-		windowed := len(logIndexClauses(crit)) > 1
+		windowed := mip16TxNums == nil && len(logIndexClauses(crit)) > 1
 		var page []queryObject
 		var logs types.Logs
 		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
-			txNums, err := applyFiltersV3(api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), crit, r.by())
-			if err != nil {
-				return true, err
+			txNums := mip16TxNums
+			if txNums == nil {
+				txNums, err = applyFiltersV3(api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), crit, r.by())
+				if err != nil {
+					return true, err
+				}
 			}
 			it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), winFrom)
 			defer it.Close()
@@ -1203,7 +1230,19 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 			}
 			return nil
 		}
-		if len(clauses) == 0 {
+		var mip16TxNums stream.U64
+		if api.idx != nil {
+			idxClauses, err := mip16TxClauses(r)
+			if err != nil {
+				return err
+			}
+			if s, ok, err := api.mip16CandidateStream(ctx, tx, idxClauses, min(from, to), max(from, to), r.desc, false); err != nil {
+				return err
+			} else if ok {
+				mip16TxNums = s
+			}
+		}
+		if mip16TxNums == nil && len(clauses) == 0 {
 			return scanBlockRange(ctx, from, to, r.desc, func(n uint64) (bool, error) {
 				block, err := api.queryBlock(ctx, tx, n)
 				if err != nil {
@@ -1227,11 +1266,14 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				return visit(n, page)
 			})
 		}
-		windowed := len(clauses) > 1
+		windowed := mip16TxNums == nil && len(clauses) > 1
 		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
-			txNums, err := callTreeTxNums(ctx, api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
-			if err != nil {
-				return true, err
+			txNums := mip16TxNums
+			if txNums == nil {
+				txNums, err = callTreeTxNums(ctx, api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
+				if err != nil {
+					return true, err
+				}
 			}
 			it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), winFrom)
 			defer it.Close()
@@ -1905,7 +1947,19 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 			return err
 		}
 		var page []queryObject
-		if len(clauses) == 0 {
+		var mip16TxNums stream.U64
+		if api.idx != nil {
+			idxClauses, err := mip16FrameClauses(r, primary)
+			if err != nil {
+				return err
+			}
+			if s, ok, err := api.mip16CandidateStream(ctx, tx, idxClauses, min(from, to), max(from, to), r.desc, true); err != nil {
+				return err
+			} else if ok {
+				mip16TxNums = s
+			}
+		}
+		if mip16TxNums == nil && len(clauses) == 0 {
 			var jobs []traceJob
 			return scanBlockRange(ctx, from, to, r.desc, func(n uint64) (bool, error) {
 				block, err := api.queryBlock(ctx, tx, n)
@@ -1945,11 +1999,14 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 			txCap = max(int(r.target), 16)
 		}
 		var jobs []traceJob
-		windowed := len(clauses) > 1
+		windowed := mip16TxNums == nil && len(clauses) > 1
 		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
-			txNums, err := callTreeTxNums(ctx, api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
-			if err != nil {
-				return true, err
+			txNums := mip16TxNums
+			if txNums == nil {
+				txNums, err = callTreeTxNums(ctx, api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
+				if err != nil {
+					return true, err
+				}
 			}
 			it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), winFrom)
 			defer it.Close()
